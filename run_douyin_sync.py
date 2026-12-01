@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from podcast_sync.config import Config, sanitize_channel_id
+from podcast_sync.cookie_health import COOKIE_MAX_AGE_DAYS, assess_cookie
 from podcast_sync.douyin_db import DouyinDatabase
 from podcast_sync.douyin_fetcher import DouyinFetcher
 from podcast_sync.feed import (
@@ -25,7 +26,7 @@ from podcast_sync.feed import (
     generate_podcast_rss,
     validate_podcast_rss,
 )
-from podcast_sync.notifier import send_douyin_episode_notification
+from podcast_sync.notifier import send_douyin_episode_notification, send_sync_warning_notification
 from podcast_sync.storage import StorageManager
 
 # Configure logging
@@ -43,6 +44,25 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("douyin_sync")
+
+#: Set once a run has reported the credential's age, so a run over several
+#: channels produces one reminder rather than one per channel.
+_cookie_alert_sent: List[bool] = []
+
+#: What the operator has to do when the credential needs replacing.
+#:
+#: The rotation is a manual step - a fresh cookie export from a logged-in
+#: browser - so the alert has to say exactly what is needed, otherwise it
+#: becomes noise that gets ignored. The file the export arrives in is the
+#: same format ``scripts/douyin_cookie_import.py`` reads.
+COOKIE_REPLACEMENT_GUIDE = (
+    "\n\n【如何更换 Cookie】"
+    "\n1. 在已登录抖音的浏览器中，用 cookie 导出插件导出 douyin.com 的 Cookie（JSON 或 cookies.txt 格式）"
+    "\n2. 把导出的文件交给 Jerry，由它执行："
+    "\n   python scripts/douyin_cookie_import.py <导出的文件> --check --github-secret"
+    "\n   （该脚本会把导出文件转成 Cookie 请求头，并加密写入仓库 Secret DOUYIN_COOKIE）"
+    "\n3. 重新派发 douyin_sync 工作流验证"
+)
 
 
 def setup_network_proxy():
@@ -180,6 +200,77 @@ async def sync_channel(
 
     # 2. Fetch latest creator posts from Douyin API
     posts = await fetcher.fetch_creator_posts(sec_user_id=sec_uid, max_posts=max_episodes)
+
+    # 2b. Judge the credential before trusting what came back.
+    # A guest session is answered with a reduced view of the feed: the newest
+    # posts are missing. Treating that as "nothing new" would report a
+    # fortnight-old feed as up to date, so the channel is skipped and the
+    # operator is told the credential needs replacing.
+    health = assess_cookie(
+        fetcher.cookie,
+        logged_in=fetcher.logged_in,
+        detail=fetcher.login_check_detail,
+    )
+    logger.info(f"[{channel_name}] Cookie health: {health.summary()}")
+
+    if health.logged_in is False:
+        logger.error(
+            f"[{channel_name}] Douyin is answering as a guest - the newest posts are "
+            f"hidden from this session. Skipping this channel to avoid reporting "
+            f"stale episodes as new."
+        )
+        send_sync_warning_notification(
+            platform="Douyin",
+            channel_name=channel_name,
+            warning_type="抖音登录态失效（会话被降级为访客）",
+            detail=(
+                "抖音返回 not_login_module / whale-decision-custom=black_no_login，"
+                f"说明当前 Cookie 已不被识别为登录态。访客视角下抖音会隐藏作者最新作品，"
+                f"因此本轮已跳过该频道，避免把一周前的作品当成新更新推送。"
+                f"（{health.summary()}）"
+                + COOKIE_REPLACEMENT_GUIDE
+            ),
+            action_summary=(
+                "已跳过本轮同步。请重新导出抖音 Cookie（浏览器导出 JSON/cookies.txt），"
+                "交给 Jerry 执行 scripts/douyin_cookie_import.py 转换并写入 DOUYIN_COOKIE 后重跑"
+            ),
+            config=cfg,
+        )
+        return False
+
+    if health.is_expired or health.should_warn:
+        remaining = health.days_remaining
+        logger.warning(
+            f"[{channel_name}] Cookie is {health.age_days:.0f} days old "
+            f"(limit {COOKIE_MAX_AGE_DAYS} days, {remaining:.0f} days remaining). "
+            f"The credential should be replaced."
+        )
+        # One alert for the whole run, not one per channel: the remedy is the
+        # same for all of them, and three identical cards is noise.
+        if not _cookie_alert_sent:
+            _cookie_alert_sent.append(True)
+            send_sync_warning_notification(
+                platform="Douyin",
+                channel_name="所有抖音频道",
+                warning_type=(
+                    f"抖音 Cookie 已使用 {health.age_days:.0f} 天"
+                    f"（上限 {COOKIE_MAX_AGE_DAYS} 天，剩余 {remaining:.0f} 天）"
+                ),
+                detail=(
+                    f"当前 Cookie 的登录时间为 {health.login_time:%Y-%m-%d %H:%M} UTC，"
+                    f"已使用 {health.age_days:.0f} 天。抖音的登录会话通常在 60~70 天后失效，"
+                    f"届时接口会返回访客视角的数据（隐藏最新作品），"
+                    f"流水线会在察觉后跳过同步并再次告警。"
+                    f"请在失效前重新导出 Cookie。"
+                    + COOKIE_REPLACEMENT_GUIDE
+                ),
+                action_summary=(
+                    f"请在 Cookie 失效前重新导出并交给 Jerry 更新 DOUYIN_COOKIE"
+                    f"（scripts/douyin_cookie_import.py --github-secret）"
+                ),
+                config=cfg,
+            )
+
     if not posts:
         logger.warning(f"[{channel_name}] No posts fetched from Douyin API. Skipping.")
         return False

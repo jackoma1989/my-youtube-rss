@@ -27,6 +27,56 @@ class DouyinFetcher:
         if self.proxy:
             logger.info(f"DouyinFetcher using proxy: {self.proxy}")
 
+        # Login-state probe results, filled in by the most recent API call.
+        # Douyin answers a guest with a reduced view of an author's feed: the
+        # newest posts are left out. A run that cannot tell a guest apart from
+        # a signed-in reader would happily report week-old posts as "new", so
+        # every response is inspected for the markers Douyin uses to say
+        # "you are not signed in".
+        self.logged_in: Optional[bool] = None
+        self.login_check_detail: str = ""
+        self.last_response_headers: Dict[str, str] = {}
+
+    def _inspect_login_state(self, payload: Optional[dict], headers: Optional[dict]) -> None:
+        """Record whether Douyin treated this request as a signed-in one.
+
+        Two independent markers, either of which is conclusive:
+
+        * ``not_login_module`` in the response body - Douyin's own flag for
+          "the caller is not logged in".
+        * ``whale-decision-custom: black_no_login`` in the response headers -
+          the risk-control verdict for the same condition.
+
+        When both are absent Douyin did not raise a guest signal, which is the
+        state a healthy, logged-in request is in.
+        """
+        headers = headers or {}
+        self.last_response_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+
+        body_flag = False
+        if isinstance(payload, dict) and payload.get("not_login_module"):
+            body_flag = True
+
+        header_flag = False
+        for key, value in self.last_response_headers.items():
+            if key == "whale-decision-custom" and "black_no_login" in value.lower():
+                header_flag = True
+                break
+
+        if body_flag or header_flag:
+            self.logged_in = False
+            markers = []
+            if body_flag:
+                markers.append("body:not_login_module")
+            if header_flag:
+                markers.append("header:whale-decision-custom=black_no_login")
+            self.login_check_detail = " Douyin flagged this session as not logged in (" + ", ".join(markers) + ")."
+            logger.warning(f"Douyin session is NOT logged in ({', '.join(markers)}). "
+                           "The feed returned to a guest omits the author's newest posts.")
+        else:
+            self.logged_in = True
+            self.login_check_detail = ""
+
     def _load_cookie(self) -> str:
         # Check environment variable first
         env_cookie = os.environ.get("DOUYIN_COOKIE", "").strip()
@@ -47,6 +97,46 @@ class DouyinFetcher:
     def _extract_uifid(self, cookie: str) -> str:
         m = re.search(r"UIFID=([^;]+)", cookie)
         return m.group(1).strip() if m else ""
+
+    def cookie_age_days(self) -> Optional[float]:
+        """Age of the cookie's login session in days, or None if unknowable.
+
+        Douyin's cookie carries ``login_time`` - the moment the account signed
+        in, in milliseconds. A session goes stale after a while, and Douyin
+        then answers with the reduced guest view of a creator's feed, so the
+        age of this field is how long the credential can still be trusted.
+
+        Returns None when the field is missing or unparsable, which means
+        "unknown", not "expired".
+        """
+        if not self.cookie:
+            return None
+        m = re.search(r"login_time=([^;]+)", self.cookie)
+        if not m:
+            return None
+        try:
+            login_ms = int(m.group(1).strip())
+        except (TypeError, ValueError):
+            return None
+        if login_ms <= 0:
+            return None
+        login_dt = datetime.fromtimestamp(login_ms / 1000.0, tz=timezone.utc)
+        return (datetime.now(tz=timezone.utc) - login_dt).total_seconds() / 86400.0
+
+    def cookie_login_time(self) -> Optional[datetime]:
+        """The moment the cookie's session was established, if the cookie says."""
+        if not self.cookie:
+            return None
+        m = re.search(r"login_time=([^;]+)", self.cookie)
+        if not m:
+            return None
+        try:
+            login_ms = int(m.group(1).strip())
+        except (TypeError, ValueError):
+            return None
+        if login_ms <= 0:
+            return None
+        return datetime.fromtimestamp(login_ms / 1000.0, tz=timezone.utc)
 
     def resolve_sec_uid(self, url: str) -> str:
         """Resolve short link or user homepage URL to sec_user_id."""
@@ -123,7 +213,43 @@ class DouyinFetcher:
             # Inject UIFID to enable WebSign
             account.params["uifid"] = self.uifid
 
+            # Observe the raw response so the login state can be judged.
+            # ``Account.run()`` hands back only the parsed list, but the guest
+            # marker lives in the body root and in the response headers, so the
+            # base class's response hook is wrapped to capture both.
+            captured: Dict[str, object] = {}
+            # The base class defines this as a plain function on the class, so
+            # the class attribute is the unbound function. It is looked up on
+            # the class rather than the instance because the instance may
+            # already carry a replacement from an earlier call.
+            original_func = getattr(type(account), "_API__return_response", None)
+
+            async def _observed_return(_instance, http_response, _func=original_func):
+                try:
+                    payload = http_response.json()
+                except Exception:
+                    payload = None
+                captured["payload"] = payload
+                try:
+                    captured["headers"] = dict(http_response.headers)
+                except Exception:
+                    captured["headers"] = {}
+                if _func is None:
+                    return payload
+                # Call the unbound function with the instance, the way Python
+                # would have.
+                return await _func(_instance, http_response)
+
+            if original_func is not None:
+                # Rebinding as a plain attribute would leave it unbound; bind
+                # the replacement to the instance so the call site's
+                # ``self.__return_response(response)`` still works.
+                account._API__return_response = _observed_return.__get__(account, type(account))
+
             posts_raw, _, _ = await account.run()
+
+            self._inspect_login_state(captured.get("payload"), captured.get("headers"))
+
             if not posts_raw:
                 logger.warning(f"No posts returned for sec_user_id: {sec_user_id}")
                 return []
