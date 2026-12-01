@@ -49,6 +49,13 @@ logger = logging.getLogger("douyin_sync")
 #: channels produces one reminder rather than one per channel.
 _cookie_alert_sent: List[bool] = []
 
+#: Channel ids that were used before a channel was renamed, and whose feeds
+#: still have subscribers.
+LEGACY_ALIAS_FEEDS: Dict[str, tuple] = {
+    "lukoudaye": ("caijinglukou",),
+    "jikewangeekerwan": ("geekerwan",),
+}
+
 #: What the operator has to do when the credential needs replacing.
 #:
 #: The rotation is a manual step - a fresh cookie export from a logged-in
@@ -166,6 +173,29 @@ def prune_icloud_folder(icloud_dir: Path, retained_episodes: List[PodcastEpisode
                 logger.warning(f"Failed to delete extra iCloud file {extra}: {e}")
 
     return deleted_count
+
+
+def publish_legacy_alias_feeds(
+    channel_id: str,
+    channel_name: str,
+    rss_xml: str,
+    storage: StorageManager,
+) -> None:
+    """Publish the feed under any legacy channel ids this channel used to have.
+
+    A channel that was renamed keeps its old feed URL alive, and people are
+    still subscribed to it. Those feeds have to be refreshed on the same
+    schedule as the current one - publishing them only when something new
+    was downloaded left them pointing at a stale snapshot for as long as no
+    new post arrived, which is exactly the window in which a subscriber is
+    most likely to be checking.
+    """
+    for alias_id in LEGACY_ALIAS_FEEDS.get(channel_id, ()):
+        try:
+            alias_url = storage.upload_channel_feed(alias_id, rss_xml)
+            logger.info(f"[{channel_name}] Also published legacy alias feed: {alias_url}")
+        except Exception as e:
+            logger.warning(f"[{channel_name}] Failed to publish legacy alias feed [{alias_id}]: {e}")
 
 
 async def sync_channel(
@@ -392,6 +422,7 @@ async def sync_channel(
             rss_xml = generate_podcast_rss(feed_channel)
             validate_podcast_rss(rss_xml, channel_id, expected_count=len(manifest))
             storage.upload_channel_feed(channel_id, rss_xml)
+            publish_legacy_alias_feeds(channel_id, channel_name, rss_xml, storage)
         return True
 
     logger.info(f"[{channel_name}] Found {len(new_posts)} new episode(s) to download.")
@@ -551,11 +582,7 @@ async def sync_channel(
     logger.info(f"[{channel_name}] RSS Feed successfully published: {feed_url}")
 
     # Also maintain legacy alias feeds on R2 for backwards compatibility
-    legacy_aliases = {"lukoudaye": "caijinglukou", "jikewangeekerwan": "geekerwan"}
-    if channel_id in legacy_aliases:
-        alias_id = legacy_aliases[channel_id]
-        alias_url = storage.upload_channel_feed(alias_id, rss_xml)
-        logger.info(f"[{channel_name}] Also published legacy alias feed: {alias_url}")
+    publish_legacy_alias_feeds(channel_id, channel_name, rss_xml, storage)
 
     # 11. Send notification (Feishu / WeChat / Telegram) for new episodes that are actually retained in the feed
     retained_ids = {ep.video_id for ep in retained}

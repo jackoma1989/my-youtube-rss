@@ -6,6 +6,7 @@ from pathlib import Path
 
 from podcast_sync.cookie_health import (
     COOKIE_MAX_AGE_DAYS,
+    COOKIE_WARN_THRESHOLD_DAYS,
     CookieHealth,
     assess_cookie,
     cookie_age_days,
@@ -89,6 +90,18 @@ class TestCookieHealth(unittest.TestCase):
         self.assertTrue(h.should_warn)
         self.assertFalse(h.is_expired)
 
+    def test_warn_stays_on_until_replaced(self):
+        """The remedy is manual, so the reminder repeats rather than firing once."""
+        for age in (COOKIE_MAX_AGE_DAYS - 1, COOKIE_MAX_AGE_DAYS - 10, COOKIE_MAX_AGE_DAYS + 5):
+            h = assess_cookie(make_cookie(ms_days_ago(age)), logged_in=True)
+            self.assertTrue(h.should_warn, f"age {age} should still remind")
+
+    def test_warn_threshold_is_the_documented_one(self):
+        h = assess_cookie(make_cookie(ms_days_ago(COOKIE_MAX_AGE_DAYS - COOKIE_WARN_THRESHOLD_DAYS + 1)), logged_in=True)
+        self.assertTrue(h.should_warn)
+        h2 = assess_cookie(make_cookie(ms_days_ago(COOKIE_MAX_AGE_DAYS - COOKIE_WARN_THRESHOLD_DAYS - 1)), logged_in=True)
+        self.assertFalse(h2.should_warn)
+
     def test_no_warn_on_a_fresh_cookie(self):
         h = assess_cookie(make_cookie(ms_days_ago(2)), logged_in=True)
         self.assertFalse(h.should_warn)
@@ -158,6 +171,36 @@ class TestCookieImport(unittest.TestCase):
         header = to_cookie_header(cookies)
         h = assess_cookie(header, logged_in=True)
         self.assertTrue(h.is_usable)
+
+
+class TestLegacyAliasFeeds(unittest.TestCase):
+    """A renamed channel's old feed URL still has subscribers."""
+
+    def test_alias_feed_is_published(self):
+        from unittest.mock import MagicMock
+        from run_douyin_sync import publish_legacy_alias_feeds
+
+        storage = MagicMock()
+        storage.upload_channel_feed.return_value = "https://example/caijinglukou.xml"
+        publish_legacy_alias_feeds("lukoudaye", "路口大爷", "<rss/>", storage)
+        storage.upload_channel_feed.assert_called_once_with("caijinglukou", "<rss/>")
+
+    def test_no_alias_means_no_upload(self):
+        from unittest.mock import MagicMock
+        from run_douyin_sync import publish_legacy_alias_feeds
+
+        storage = MagicMock()
+        publish_legacy_alias_feeds("cuiyutao", "崔玉涛", "<rss/>", storage)
+        storage.upload_channel_feed.assert_not_called()
+
+    def test_alias_failure_does_not_raise(self):
+        """One failing alias must not take the whole channel down."""
+        from unittest.mock import MagicMock
+        from run_douyin_sync import publish_legacy_alias_feeds
+
+        storage = MagicMock()
+        storage.upload_channel_feed.side_effect = RuntimeError("R2 down")
+        publish_legacy_alias_feeds("lukoudaye", "路口大爷", "<rss/>", storage)  # must not raise
 
 
 class TestLoginStateDetection(unittest.TestCase):

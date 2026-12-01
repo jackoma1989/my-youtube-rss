@@ -39,13 +39,16 @@ COOKIE_MAX_AGE_DAYS = 60
 
 #: Days remaining before the limit at which the reminder starts firing.
 #:
-#: The list runs downwards as the session ages, and the reminder fires once
-#: the remaining time drops to the first entry - 45 days left, a session
-#: already two weeks old. Starting earlier would warn about a credential
-#: that is still perfectly good; the point of the alert is that a rotation
-#: takes a person a few minutes, and that has to happen before the session
-#: dies, not on the day it does.
-COOKIE_WARN_THRESHOLDS = (45, 30, 21, 14, 7, 3, 1)
+#: The reminder is continuous rather than stepped: once the session enters
+#: the window it keeps asking on every run, because the remedy - a fresh
+#: cookie export - is a manual step that may be missed the first time it is
+#: mentioned. A single threshold says what actually happens; a list of
+#: near-duplicate numbers would imply a precision the code does not have.
+#:
+#: 45 days is a session already two weeks old - early enough to rotate
+#: without pressure, late enough not to nag about a credential that is
+#: still perfectly good.
+COOKIE_WARN_THRESHOLD_DAYS = 45
 
 
 @dataclass
@@ -75,14 +78,13 @@ class CookieHealth:
     def should_warn(self) -> bool:
         """Whether a reminder about the credential is due.
 
-        The thresholds are days remaining before the limit, so the reminder
-        starts once the session has aged into the last 60 days and repeats as
-        the deadline nears.
+        True once the session enters the warning window, and it stays true
+        until the credential is replaced.
         """
         remaining = self.days_remaining
         if remaining is None:
             return False
-        return any(remaining <= t for t in COOKIE_WARN_THRESHOLDS)
+        return remaining <= COOKIE_WARN_THRESHOLD_DAYS
 
     @property
     def is_usable(self) -> bool:
@@ -163,7 +165,7 @@ def assess_cookie(
 
 __all__ = [
     "COOKIE_MAX_AGE_DAYS",
-    "COOKIE_WARN_THRESHOLDS",
+    "COOKIE_WARN_THRESHOLD_DAYS",
     "CookieHealth",
     "assess_cookie",
     "cookie_age_days",
