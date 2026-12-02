@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import secrets
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -316,6 +317,66 @@ def send_feishu_message(
         return None
 
 
+def send_ai_inbox_message(
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    title: str = "",
+    content: str = "",
+    source: str = "podcast-sync",
+    url: str = "",
+    tags: Optional[list] = None,
+    timeout: int = 15,
+) -> Optional[dict]:
+    """
+    Push a message into the self-hosted AI Inbox (FastAPI + SQLite), rendered by the WeChat mini program.
+    Zero third-party dependencies (pure standard urllib).
+    """
+    if not base_url or not api_key:
+        logger.debug("AI inbox base_url or api_key missing. Skipping AI inbox notification.")
+        return None
+
+    target = str(base_url).strip().rstrip("/")
+    if not target:
+        logger.debug("AI inbox base_url is empty. Skipping AI inbox notification.")
+        return None
+
+    payload = {
+        "title": (title or "播客有新单集更新").strip()[:500],
+        "content": content or "",
+        "source": (source or "podcast-sync")[:100],
+        "url": url or "",
+        "tags": list(tags or []),
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{target}/api/inbox",
+        data=body,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-API-Key": api_key,
+            "User-Agent": "podcast-sync-ai-inbox/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            res = json.loads(raw) if raw else {}
+            logger.info(f"AI inbox notification delivered successfully (id: {res.get('id')}).")
+            return res
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        logger.error(f"AI inbox notification failed (HTTP {e.code}): {detail}")
+        return None
+    except Exception as e:
+        logger.error(f"Failed to send AI inbox notification: {e}")
+        return None
+
+
 def _format_episode_plain(
     platform_name: str,
     channel_label: str,
@@ -374,6 +435,23 @@ def _format_episode_feishu_markdown(
     return "\n\n".join(lines)
 
 
+def _format_episode_inbox_markdown(
+    platform_name: str,
+    channel_label: str,
+    channel_title: str,
+    episode: PodcastEpisode,
+    feed_url: str = "",
+) -> str:
+    """Format the AI inbox body (the inbox renders Markdown, same body as the Feishu card)."""
+    return _format_episode_feishu_markdown(
+        platform_name=platform_name,
+        channel_label=channel_label,
+        channel_title=channel_title,
+        episode=episode,
+        feed_url=feed_url,
+    )
+
+
 def send_dual_episode_notification(
     platform: str,
     creator_name: str,
@@ -393,13 +471,16 @@ def send_dual_episode_notification(
     feishu_receive_id: Optional[str] = None,
     feishu_receive_id_type: Optional[str] = None,
     feishu_webhook_url: Optional[str] = None,
+    # AI Inbox (WeChat mini program) config
+    ai_inbox_base_url: Optional[str] = None,
+    ai_inbox_api_key: Optional[str] = None,
 ) -> dict:
     """
-    Multi-channel notification dispatcher (Telegram + WeChat + Feishu).
+    Multi-channel notification dispatcher (Telegram + WeChat + Feishu + AI Inbox).
     Sends notifications in parallel with complete fault isolation.
     Failure on one platform does not impact the others.
     """
-    results = {"telegram": None, "wechat": None, "feishu": None}
+    results = {"telegram": None, "wechat": None, "feishu": None, "ai_inbox": None}
 
     # Normalize platform meta
     platform_lower = (platform or "youtube").lower()
@@ -409,18 +490,24 @@ def send_dual_episode_notification(
         default_name = "Bilibili UP主"
         orig_label = "B站原视频"
         icon = "📺"
+        inbox_source = "podcast-bilibili"
+        inbox_tags = ["播客", "B站"]
     elif platform_lower in ("douyin", "抖音"):
         title_banner = "抖音播客有新单集更新"
         channel_label = "👤 博主"
         default_name = "抖音创作者"
         orig_label = "抖音原视频"
         icon = "🎵"
+        inbox_source = "podcast-douyin"
+        inbox_tags = ["播客", "抖音"]
     else:
         title_banner = "YouTube 播客有新单集更新"
         channel_label = "📺 频道"
         default_name = "YouTube 频道"
         orig_label = "原片地址"
         icon = "🎙️"
+        inbox_source = "podcast-youtube"
+        inbox_tags = ["播客", "YouTube"]
 
     name = creator_name or default_name
 
@@ -507,6 +594,28 @@ def send_dual_episode_notification(
         except Exception as fe:
             logger.error(f"Feishu notification execution error: {fe}")
 
+    # 4. AI Inbox Notification (self-hosted inbox, read by the WeChat mini program)
+    if ai_inbox_base_url and ai_inbox_api_key:
+        try:
+            inbox_body = _format_episode_inbox_markdown(
+                platform_name=title_banner,
+                channel_label=channel_label,
+                channel_title=name,
+                episode=episode,
+                feed_url=feed_url,
+            )
+            results["ai_inbox"] = send_ai_inbox_message(
+                base_url=ai_inbox_base_url,
+                api_key=ai_inbox_api_key,
+                title=f"{icon} {title_banner}",
+                content=inbox_body,
+                source=inbox_source,
+                url=episode.webpage_url or "",
+                tags=inbox_tags,
+            )
+        except Exception as ie:
+            logger.error(f"AI inbox notification execution error: {ie}")
+
     return results
 
 
@@ -547,11 +656,16 @@ def send_new_episode_notification(
     fs_recv_type = kwargs.get("feishu_receive_id_type") or getattr(config, "feishu_receive_id_type", None) or os.environ.get("FEISHU_RECEIVE_ID_TYPE")
     fs_webhook = kwargs.get("feishu_webhook_url") or getattr(config, "feishu_webhook_url", None) or os.environ.get("FEISHU_WEBHOOK_URL")
 
-    # If neither Telegram, WeChat, nor Feishu is configured, return None immediately
+    # AI Inbox (self-hosted inbox read by the WeChat mini program) credentials
+    inbox_base_url = kwargs.get("ai_inbox_base_url") or getattr(config, "ai_inbox_base_url", None) or os.environ.get("AI_INBOX_BASE_URL")
+    inbox_api_key = kwargs.get("ai_inbox_api_key") or getattr(config, "ai_inbox_api_key", None) or os.environ.get("AI_INBOX_API_KEY")
+
+    # If no notification channel is configured, return None immediately
     has_tg = bool(tg_token and tg_chat)
     has_wc = bool(wc_token and wc_user)
     has_fs = bool(fs_webhook or (fs_app_id and fs_app_secret and fs_recv_id))
-    if not (has_tg or has_wc or has_fs):
+    has_inbox = bool(inbox_base_url and inbox_api_key)
+    if not (has_tg or has_wc or has_fs or has_inbox):
         return None
 
     res = send_dual_episode_notification(
@@ -570,8 +684,10 @@ def send_new_episode_notification(
         feishu_receive_id=fs_recv_id,
         feishu_receive_id_type=fs_recv_type,
         feishu_webhook_url=fs_webhook,
+        ai_inbox_base_url=inbox_base_url,
+        ai_inbox_api_key=inbox_api_key,
     )
-    return res.get("telegram") or res.get("wechat") or res.get("feishu")
+    return res.get("telegram") or res.get("wechat") or res.get("feishu") or res.get("ai_inbox")
 
 
 def send_douyin_episode_notification(
@@ -610,11 +726,16 @@ def send_douyin_episode_notification(
     fs_recv_type = kwargs.get("feishu_receive_id_type") or getattr(config, "feishu_receive_id_type", None) or os.environ.get("FEISHU_RECEIVE_ID_TYPE")
     fs_webhook = kwargs.get("feishu_webhook_url") or getattr(config, "feishu_webhook_url", None) or os.environ.get("FEISHU_WEBHOOK_URL")
 
-    # If neither Telegram, WeChat, nor Feishu is configured, return None immediately
+    # AI Inbox (self-hosted inbox read by the WeChat mini program) credentials
+    inbox_base_url = kwargs.get("ai_inbox_base_url") or getattr(config, "ai_inbox_base_url", None) or os.environ.get("AI_INBOX_BASE_URL")
+    inbox_api_key = kwargs.get("ai_inbox_api_key") or getattr(config, "ai_inbox_api_key", None) or os.environ.get("AI_INBOX_API_KEY")
+
+    # If no notification channel is configured, return None immediately
     has_tg = bool(tg_token and tg_chat)
     has_wc = bool(wc_token and wc_user)
     has_fs = bool(fs_webhook or (fs_app_id and fs_app_secret and fs_recv_id))
-    if not (has_tg or has_wc or has_fs):
+    has_inbox = bool(inbox_base_url and inbox_api_key)
+    if not (has_tg or has_wc or has_fs or has_inbox):
         return None
 
     res = send_dual_episode_notification(
@@ -633,8 +754,10 @@ def send_douyin_episode_notification(
         feishu_receive_id=fs_recv_id,
         feishu_receive_id_type=fs_recv_type,
         feishu_webhook_url=fs_webhook,
+        ai_inbox_base_url=inbox_base_url,
+        ai_inbox_api_key=inbox_api_key,
     )
-    return res.get("telegram") or res.get("wechat") or res.get("feishu")
+    return res.get("telegram") or res.get("wechat") or res.get("feishu") or res.get("ai_inbox")
 
 
 def send_bilibili_episode_notification(
@@ -673,11 +796,16 @@ def send_bilibili_episode_notification(
     fs_recv_type = kwargs.get("feishu_receive_id_type") or getattr(config, "feishu_receive_id_type", None) or os.environ.get("FEISHU_RECEIVE_ID_TYPE")
     fs_webhook = kwargs.get("feishu_webhook_url") or getattr(config, "feishu_webhook_url", None) or os.environ.get("FEISHU_WEBHOOK_URL")
 
-    # If neither Telegram, WeChat, nor Feishu is configured, return None immediately
+    # AI Inbox (self-hosted inbox read by the WeChat mini program) credentials
+    inbox_base_url = kwargs.get("ai_inbox_base_url") or getattr(config, "ai_inbox_base_url", None) or os.environ.get("AI_INBOX_BASE_URL")
+    inbox_api_key = kwargs.get("ai_inbox_api_key") or getattr(config, "ai_inbox_api_key", None) or os.environ.get("AI_INBOX_API_KEY")
+
+    # If no notification channel is configured, return None immediately
     has_tg = bool(tg_token and tg_chat)
     has_wc = bool(wc_token and wc_user)
     has_fs = bool(fs_webhook or (fs_app_id and fs_app_secret and fs_recv_id))
-    if not (has_tg or has_wc or has_fs):
+    has_inbox = bool(inbox_base_url and inbox_api_key)
+    if not (has_tg or has_wc or has_fs or has_inbox):
         return None
 
     res = send_dual_episode_notification(
@@ -696,8 +824,10 @@ def send_bilibili_episode_notification(
         feishu_receive_id=fs_recv_id,
         feishu_receive_id_type=fs_recv_type,
         feishu_webhook_url=fs_webhook,
+        ai_inbox_base_url=inbox_base_url,
+        ai_inbox_api_key=inbox_api_key,
     )
-    return res.get("telegram") or res.get("wechat") or res.get("feishu")
+    return res.get("telegram") or res.get("wechat") or res.get("feishu") or res.get("ai_inbox")
 
 
 def send_sync_warning_notification(
@@ -718,6 +848,10 @@ def send_sync_warning_notification(
     fs_recv_id = kwargs.get("feishu_receive_id") or getattr(config, "feishu_receive_id", None) or os.environ.get("FEISHU_RECEIVE_ID") or os.environ.get("FEISHU_HOME_CHANNEL")
     fs_recv_type = kwargs.get("feishu_receive_id_type") or getattr(config, "feishu_receive_id_type", None) or os.environ.get("FEISHU_RECEIVE_ID_TYPE")
     fs_webhook = kwargs.get("feishu_webhook_url") or getattr(config, "feishu_webhook_url", None) or os.environ.get("FEISHU_WEBHOOK_URL")
+
+    # AI Inbox (self-hosted inbox read by the WeChat mini program) credentials
+    inbox_base_url = kwargs.get("ai_inbox_base_url") or getattr(config, "ai_inbox_base_url", None) or os.environ.get("AI_INBOX_BASE_URL")
+    inbox_api_key = kwargs.get("ai_inbox_api_key") or getattr(config, "ai_inbox_api_key", None) or os.environ.get("AI_INBOX_API_KEY")
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     feishu_lines = [
@@ -746,6 +880,21 @@ def send_sync_warning_notification(
             )
         except Exception as e:
             logger.error(f"Failed to send sync warning notification via Feishu: {e}")
+
+    # AI Inbox (WeChat mini program) — primary channel for sync warnings/failures
+    if inbox_base_url and inbox_api_key:
+        try:
+            inbox_res = send_ai_inbox_message(
+                base_url=inbox_base_url,
+                api_key=inbox_api_key,
+                title=f"⚠️ {platform} 播客同步风控提醒",
+                content=feishu_markdown,
+                source="podcast-sync-warning",
+                tags=["播客", "告警", platform],
+            )
+            res = {"feishu": res, "ai_inbox": inbox_res}
+        except Exception as e:
+            logger.error(f"Failed to send sync warning notification via AI inbox: {e}")
 
     return res
 

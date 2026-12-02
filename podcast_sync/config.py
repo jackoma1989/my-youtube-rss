@@ -100,6 +100,10 @@ class Config:
     feishu_receive_id_type: Optional[str] = None
     feishu_webhook_url: Optional[str] = None
 
+    # AI Inbox (self-hosted FastAPI inbox read by the WeChat mini program, optional)
+    ai_inbox_base_url: Optional[str] = None
+    ai_inbox_api_key: Optional[str] = None
+
     # Execution Options
     dry_run: bool = False
     output_dir: Path = field(default_factory=lambda: Path("./output"))
@@ -301,6 +305,8 @@ class Config:
             feishu_receive_id=fs_recv_id,
             feishu_receive_id_type=fs_recv_type,
             feishu_webhook_url=fs_webhook,
+            ai_inbox_base_url=os.environ.get("AI_INBOX_BASE_URL", "").strip() or None,
+            ai_inbox_api_key=os.environ.get("AI_INBOX_API_KEY", "").strip() or None,
             dry_run=get_bool("DRY_RUN", False),
             output_dir=Path(output_dir_str),
             youtube_cookies=os.environ.get("YOUTUBE_COOKIES", "").strip() or None,

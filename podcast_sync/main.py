@@ -278,9 +278,10 @@ def sync_single_channel(
         or (config.wechat_bot_token and config.wechat_user_id)
         or config.feishu_webhook_url
         or (config.feishu_app_id and config.feishu_app_secret and config.feishu_receive_id)
+        or (config.ai_inbox_base_url and config.ai_inbox_api_key)
     )
     if valid_new_episodes and has_notification:
-        logger.info(f"[{channel_id}] Sending episode notifications (Feishu / WeChat / Telegram) for {len(valid_new_episodes)} new episode(s)...")
+        logger.info(f"[{channel_id}] Sending episode notifications (Feishu / WeChat / Telegram / AI Inbox) for {len(valid_new_episodes)} new episode(s)...")
         for new_ep in valid_new_episodes:
             try:
                 send_new_episode_notification(
