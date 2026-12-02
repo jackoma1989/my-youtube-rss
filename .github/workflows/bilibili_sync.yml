@@ -169,11 +169,8 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
-          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
-          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
-          FEISHU_RECEIVE_ID: ${{ secrets.FEISHU_RECEIVE_ID }}
-          FEISHU_RECEIVE_ID_TYPE: ${{ secrets.FEISHU_RECEIVE_ID_TYPE || vars.FEISHU_RECEIVE_ID_TYPE || '' }}
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          AI_INBOX_BASE_URL: ${{ vars.AI_INBOX_BASE_URL || secrets.AI_INBOX_BASE_URL }}
+          AI_INBOX_API_KEY: ${{ secrets.AI_INBOX_API_KEY }}
         run: |
           if [ -z "$CHINA_PROXY" ] && [ -n "$TAILSCALE_AUTH_KEY" ]; then
             echo "Auto-detected TAILSCALE_AUTH_KEY. Setting CHINA_PROXY to http://127.0.0.1:1055"
@@ -187,3 +184,54 @@ jobs:
             ARGS="$ARGS --force"
           fi
           python run_bilibili_sync.py $ARGS
+
+      - name: Notify AI Inbox (failure)
+        if: failure()
+        env:
+          AI_INBOX_BASE_URL: ${{ vars.AI_INBOX_BASE_URL || secrets.AI_INBOX_BASE_URL }}
+          AI_INBOX_API_KEY: ${{ secrets.AI_INBOX_API_KEY }}
+          INBOX_PLATFORM: B站
+          INBOX_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INBOX_ACTOR: ${{ github.actor }}
+          INBOX_REF: ${{ github.ref }}
+          INBOX_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "$AI_INBOX_BASE_URL" ] || [ -z "$AI_INBOX_API_KEY" ]; then
+            echo "AI inbox credentials missing; skipping failure notification."
+            exit 0
+          fi
+          python3 <<'PY'
+          import json, os, urllib.request, urllib.error
+          base = os.environ["AI_INBOX_BASE_URL"].rstrip("/")
+          key = os.environ["AI_INBOX_API_KEY"]
+          platform = os.environ.get("INBOX_PLATFORM", "GitHub Actions")
+          content = "\n".join([
+              "**工作流**: %s 播客同步失败" % platform,
+              "- 运行状态：%s" % os.environ.get("INBOX_STATUS", "failure"),
+              "- 分支/引用：%s" % os.environ.get("INBOX_REF", ""),
+              "- 触发人：%s" % os.environ.get("INBOX_ACTOR", ""),
+              "- 运行链接：%s" % os.environ.get("INBOX_RUN_URL", ""),
+              "",
+              "请到 GitHub Actions 日志查看详细报错；本轮未产出新单集播客。",
+          ])
+          payload = {
+              "title": "⚠️ %s 播客同步失败" % platform,
+              "content": content,
+              "source": "github-actions-failure",
+              "tags": ["GitHub Actions", "失败", platform],
+          }
+          data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+          headers = {
+              "Content-Type": "application/json; charset=utf-8",
+              "X-API-Key": key,
+              "User-Agent": "github-actions-failure-notify/1.0",
+          }
+          req = urllib.request.Request(base + "/api/inbox", data=data, headers=headers, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print("AI inbox failure notification sent:", resp.read().decode("utf-8", "replace")[:200])
+          except urllib.error.HTTPError as e:
+              print("AI inbox failure notification failed: HTTP %s" % e.code)
+          except Exception as e:
+              print("AI inbox failure notification failed: %s" % e)
+          PY

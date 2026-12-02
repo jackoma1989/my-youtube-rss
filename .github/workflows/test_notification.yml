@@ -2,7 +2,7 @@ name: Test Notification Channels
 
 on:
   workflow_dispatch:
-    description: 'Trigger a real-time connectivity test for Feishu, WeChat, and Telegram'
+    description: 'Trigger a real-time connectivity test for Feishu, WeChat, Telegram, and AI Inbox'
 
 jobs:
   test-notifications:
@@ -29,5 +29,7 @@ jobs:
           WECHAT_BASE_URL: ${{ vars.WECHAT_BASE_URL || secrets.WECHAT_BASE_URL || 'https://ilinkai.weixin.qq.com' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          AI_INBOX_BASE_URL: ${{ vars.AI_INBOX_BASE_URL || secrets.AI_INBOX_BASE_URL }}
+          AI_INBOX_API_KEY: ${{ secrets.AI_INBOX_API_KEY }}
         run: |
           python scripts/test_notification.py
