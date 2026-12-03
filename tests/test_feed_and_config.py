@@ -1017,5 +1017,77 @@ class TestPodcastSync(unittest.TestCase):
         self.assertIn("巫师财经", body["content"])
 
 
+    def test_douyin_and_bilibili_wrappers_route_to_the_ai_inbox(self):
+        """The platform-specific wrappers must reach the inbox with the right source/tags."""
+        from unittest.mock import patch, MagicMock
+        from podcast_sync.notifier import (
+            send_douyin_episode_notification,
+            send_bilibili_episode_notification,
+        )
+
+        ep = PodcastEpisode(
+            video_id="ep_inbox_route",
+            title="收件箱路由验证",
+            description="Desc",
+            pub_date=datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc),
+            duration_seconds=300,
+            audio_filename="audio/test/ep_inbox_route.m4a",
+            audio_url="https://podcast.example.com/audio/test/ep_inbox_route.m4a",
+            file_size_bytes=2048,
+            thumbnail_url="",
+            webpage_url="https://example.com/v/ep_inbox_route",
+        )
+
+        for func, source, tag in (
+            (send_douyin_episode_notification, "podcast-douyin", "抖音"),
+            (send_bilibili_episode_notification, "podcast-bilibili", "B站"),
+        ):
+            fake_resp = MagicMock()
+            fake_resp.read.return_value = json.dumps({"id": 9, "message": "created"}).encode("utf-8")
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.__exit__.return_value = False
+            with patch("podcast_sync.notifier.urllib.request.urlopen", return_value=fake_resp) as mock_urlopen:
+                res = func(
+                    creator_name="某创作者",
+                    episode=ep,
+                    feed_url="https://podcast.example.com/feed.xml",
+                    ai_inbox_base_url="https://inbox.example.com",
+                    ai_inbox_api_key="secret-key",
+                )
+            self.assertIsNotNone(res, f"{func.__name__} 未返回收件箱投递结果")
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "https://inbox.example.com/api/inbox")
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["source"], source)
+            self.assertIn(tag, body["tags"])
+            self.assertIn("播客", body["tags"])
+            self.assertIn("收件箱路由验证", body["content"])
+
+    def test_active_channel_description(self):
+        from podcast_sync.notifier import describe_active_notification_channels
+
+        class _Cfg:
+            ai_inbox_base_url = "https://inbox.example.com"
+            ai_inbox_api_key = "k"
+            telegram_bot_token = None
+            telegram_chat_id = None
+            wechat_bot_token = None
+            wechat_user_id = None
+            feishu_webhook_url = None
+            feishu_app_id = None
+            feishu_app_secret = None
+            feishu_receive_id = None
+
+        self.assertEqual(describe_active_notification_channels(_Cfg()), "AI Inbox")
+        self.assertEqual(describe_active_notification_channels(None), "none")
+
+        class _OnlyFeishu(_Cfg):
+            ai_inbox_base_url = None
+            ai_inbox_api_key = None
+            feishu_webhook_url = "https://open.feishu.cn/hook/x"
+
+        self.assertEqual(describe_active_notification_channels(_OnlyFeishu()), "Feishu")
+
+
 if __name__ == "__main__":
     unittest.main()
