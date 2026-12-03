@@ -926,5 +926,96 @@ class TestPodcastSync(unittest.TestCase):
             self.assertIn("容灾保护", card_data["elements"][0]["text"]["content"])
 
 
+    def test_ai_inbox_message_delivery(self):
+        from unittest.mock import MagicMock
+        from podcast_sync.notifier import send_ai_inbox_message
+
+        # 1. Missing credentials -> no request is made at all
+        with patch("podcast_sync.notifier.urllib.request.urlopen") as mock_urlopen:
+            self.assertIsNone(send_ai_inbox_message("", "key", "标题", "正文"))
+            self.assertIsNone(send_ai_inbox_message("https://inbox.example.com", "", "标题", "正文"))
+            self.assertEqual(mock_urlopen.call_count, 0)
+
+        # 2. Successful delivery: correct URL, method, header and payload
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = json.dumps({"id": 42, "message": "created"}).encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        with patch("podcast_sync.notifier.urllib.request.urlopen", return_value=fake_resp) as mock_urlopen:
+            res = send_ai_inbox_message(
+                base_url="https://inbox.example.com/",
+                api_key="secret-key",
+                title="抖音播客有新单集更新",
+                content="正文内容",
+                source="podcast-douyin",
+                url="https://example.com/v/1",
+                tags=["播客", "抖音"],
+            )
+        self.assertEqual(res.get("id"), 42)
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://inbox.example.com/api/inbox")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.headers.get("X-api-key"), "secret-key")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["title"], "抖音播客有新单集更新")
+        self.assertEqual(body["content"], "正文内容")
+        self.assertEqual(body["source"], "podcast-douyin")
+        self.assertEqual(body["url"], "https://example.com/v/1")
+        self.assertEqual(body["tags"], ["播客", "抖音"])
+
+    def test_ai_inbox_opens_the_notification_gate_in_every_sync_entrypoint(self):
+        """Regression guard (2026-12-03): the workflows no longer inject FEISHU_* creds.
+
+        If an entrypoint's has_notification check ignores the AI Inbox, every
+        notification for that platform is silently skipped. douyin/bilibili hit
+        exactly this bug, so the gate is asserted statically for all three.
+        """
+        import ast
+
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in ("podcast_sync/main.py", "run_douyin_sync.py", "run_bilibili_sync.py"):
+            path = repo_root / rel
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            gates = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and any(getattr(t, "id", None) == "has_notification" for t in node.targets)
+            ]
+            self.assertTrue(gates, f"{rel} 未找到 has_notification 赋值")
+            segment = ast.get_source_segment(source, gates[0]) or ""
+            self.assertIn(
+                "ai_inbox", segment,
+                f"{rel} 的 has_notification 未包含 ai_inbox 分支，通知会被整段跳过",
+            )
+
+    def test_sync_warning_notification_reaches_the_ai_inbox(self):
+        from unittest.mock import patch, MagicMock
+        from podcast_sync.notifier import send_sync_warning_notification
+
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = json.dumps({"id": 7, "message": "created"}).encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        with patch("podcast_sync.notifier.urllib.request.urlopen", return_value=fake_resp) as mock_urlopen:
+            res = send_sync_warning_notification(
+                platform="Bilibili",
+                channel_name="巫师财经",
+                warning_type="平台晚高峰反爬风控拦截 (412 / 352)",
+                detail="抓取 space 失败: B站服务器返回 HTTP 412",
+                action_summary="触发容灾保护：跳过本轮平稳退出",
+                ai_inbox_base_url="https://inbox.example.com",
+                ai_inbox_api_key="secret-key",
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["ai_inbox"].get("id"), 7)
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://inbox.example.com/api/inbox")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["source"], "podcast-sync-warning")
+        self.assertIn("风控", body["title"])
+        self.assertIn("巫师财经", body["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

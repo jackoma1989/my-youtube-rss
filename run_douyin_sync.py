@@ -26,7 +26,11 @@ from podcast_sync.feed import (
     generate_podcast_rss,
     validate_podcast_rss,
 )
-from podcast_sync.notifier import send_douyin_episode_notification, send_sync_warning_notification
+from podcast_sync.notifier import (
+    send_douyin_episode_notification,
+    send_sync_warning_notification,
+    describe_active_notification_channels,
+)
 from podcast_sync.storage import StorageManager
 
 # Configure logging
@@ -584,7 +588,7 @@ async def sync_channel(
     # Also maintain legacy alias feeds on R2 for backwards compatibility
     publish_legacy_alias_feeds(channel_id, channel_name, rss_xml, storage)
 
-    # 11. Send notification (Feishu / WeChat / Telegram) for new episodes that are actually retained in the feed
+    # 11. Send notification (AI Inbox / Feishu / WeChat / Telegram) for new episodes that are actually retained in the feed
     retained_ids = {ep.video_id for ep in retained}
     valid_new_episodes = [ep for ep in newly_added_episodes if ep.video_id in retained_ids]
     has_notification = bool(
@@ -592,7 +596,9 @@ async def sync_channel(
         or (cfg.wechat_bot_token and cfg.wechat_user_id)
         or cfg.feishu_webhook_url
         or (cfg.feishu_app_id and cfg.feishu_app_secret and cfg.feishu_receive_id)
+        or (cfg.ai_inbox_base_url and cfg.ai_inbox_api_key)
     )
+    logger.info(f"Notification channels armed: {describe_active_notification_channels(cfg)}")
     if not cfg.dry_run and has_notification:
         for ep in valid_new_episodes:
             logger.info(f"Sending notification for [{ep.title}]...")

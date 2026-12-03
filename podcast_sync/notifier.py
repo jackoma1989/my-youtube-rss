@@ -452,6 +452,28 @@ def _format_episode_inbox_markdown(
     )
 
 
+def describe_active_notification_channels(config: Optional[object]) -> str:
+    """Human-readable list of the notification channels that are armed for this run.
+
+    Logged by every sync entrypoint so it is always visible whether or not a
+    new episode was found — the fastest way to spot a mis-wired channel.
+    """
+    channels: list[str] = []
+    if getattr(config, "ai_inbox_base_url", None) and getattr(config, "ai_inbox_api_key", None):
+        channels.append("AI Inbox")
+    if getattr(config, "telegram_bot_token", None) and getattr(config, "telegram_chat_id", None):
+        channels.append("Telegram")
+    if getattr(config, "wechat_bot_token", None) and getattr(config, "wechat_user_id", None):
+        channels.append("WeChat(iLink)")
+    if getattr(config, "feishu_webhook_url", None) or (
+        getattr(config, "feishu_app_id", None)
+        and getattr(config, "feishu_app_secret", None)
+        and getattr(config, "feishu_receive_id", None)
+    ):
+        channels.append("Feishu")
+    return ", ".join(channels) if channels else "none"
+
+
 def send_dual_episode_notification(
     platform: str,
     creator_name: str,
