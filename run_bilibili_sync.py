@@ -379,7 +379,6 @@ def sync_single_bilibili_channel(
         or (cfg.feishu_app_id and cfg.feishu_app_secret and cfg.feishu_receive_id)
         or (cfg.ai_inbox_base_url and cfg.ai_inbox_api_key)
     )
-    logger.info(f"Notification channels armed: {describe_active_notification_channels(cfg)}")
     if not cfg.dry_run and has_notification:
         for ep in valid_new_episodes:
             logger.info(f"Sending notification for [{ep.title}]...")
@@ -534,6 +533,8 @@ def main() -> int:
     cfg = Config.from_env()
     if args.dry_run:
         cfg.dry_run = True
+    logger.info(f"Dry run mode: {cfg.dry_run}")
+    logger.info(f"Notification channels armed: {describe_active_notification_channels(cfg)}")
 
     storage = StorageManager(cfg)
     storage.abort_incomplete_multipart_uploads()

@@ -280,7 +280,6 @@ def sync_single_channel(
         or (config.feishu_app_id and config.feishu_app_secret and config.feishu_receive_id)
         or (config.ai_inbox_base_url and config.ai_inbox_api_key)
     )
-    logger.info(f"Notification channels armed: {describe_active_notification_channels(config)}")
     if valid_new_episodes and has_notification:
         logger.info(f"[{channel_id}] Sending episode notifications (Feishu / WeChat / Telegram / AI Inbox) for {len(valid_new_episodes)} new episode(s)...")
         for new_ep in valid_new_episodes:
@@ -333,6 +332,7 @@ def sync():
     logger.info("=== Starting Multi-Channel YouTube Podcast Sync ===")
     logger.info(f"Total configured channels: {len(channels_to_process)}")
     logger.info(f"Dry run mode: {config.dry_run}")
+    logger.info(f"Notification channels armed: {describe_active_notification_channels(config)}")
 
     storage = StorageManager(config)
     yt = YouTubeFetcher(config)
